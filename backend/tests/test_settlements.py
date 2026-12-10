@@ -1,9 +1,12 @@
+from unittest.mock import patch
+
 import pytest
 from sqlalchemy.orm import Session
 from fastapi.testclient import TestClient
 
 from app.api.balance import calculate_group_balances, simplify_debts
-from app.models.base import Expense, Group, User
+from app.core.config import settings
+from app.models.base import Expense, Group, Notification, User
 
 
 def test_simplify_debts_base_case_three_members_equal():
@@ -190,4 +193,91 @@ def test_get_group_balance_api_endpoint(client: TestClient, db_session: Session,
     eve_headers = auth_headers(external_user)
     forbidden_response = client.get(f"/api/groups/{test_group.id}/balance", headers=eve_headers)
     assert forbidden_response.status_code == 403
+
+
+def test_monthly_trigger_sends_emails_to_both_debtor_and_creditor_and_deduplicates(
+    client: TestClient,
+    db_session: Session,
+    user_a: User,
+    user_b: User,
+):
+    """
+    Miesięczny trigger wysyła maile zarówno do dłużnika, jak i wierzyciela,
+    a kolejne wywołanie w tym samym miesiącu nie duplikuje wysyłki.
+    """
+    group = Group(name="Mieszkanie")
+    group.members.extend([user_a, user_b])
+    db_session.add(group)
+    db_session.commit()
+    db_session.refresh(group)
+
+    # user_a (wierzyciel) płaci 200 PLN za 2 osoby -> user_b (dłużnik) jest winny 100 PLN
+    expense = Expense(title="Prąd", amount=20000, payer_id=user_a.id, group_id=group.id)
+    db_session.add(expense)
+    db_session.commit()
+
+    headers = {"X-Cron-Key": settings.CRON_SECRET}
+
+    with patch("app.api.balance.send_monthly_settlement_email", return_value=True) as mock_debtor_mail, \
+         patch("app.api.balance.send_monthly_creditor_settlement_email", return_value=True) as mock_creditor_mail:
+        first_res = client.post("/api/settlements/monthly-trigger", headers=headers)
+        assert first_res.status_code == 200
+        data = first_res.json()
+        assert data["emails_sent"] == 2
+        assert data["emails_failed"] == 0
+        assert data["skipped_already_sent"] == 0
+        assert mock_debtor_mail.call_count == 1
+        assert mock_creditor_mail.call_count == 1
+        assert mock_debtor_mail.call_args.kwargs["recipient_email"] == user_b.email
+        assert mock_creditor_mail.call_args.kwargs["recipient_email"] == user_a.email
+
+        # Drugie wywołanie (np. zapasowy cron o 12:17) powinno pominąć obu użytkowników
+        second_res = client.post("/api/settlements/monthly-trigger", headers=headers)
+        assert second_res.status_code == 200
+        data2 = second_res.json()
+        assert data2["emails_sent"] == 0
+        assert data2["skipped_already_sent"] == 2
+        assert mock_debtor_mail.call_count == 1
+        assert mock_creditor_mail.call_count == 1
+
+
+def test_monthly_trigger_does_not_mark_sent_when_email_fails(
+    client: TestClient,
+    db_session: Session,
+    user_a: User,
+    user_b: User,
+):
+    """
+    Jeśli wysyłka maila się nie powiedzie, znacznik Notification nie może zostać zapisany,
+    a endpoint zwraca 502, żeby ponowienie mogło faktycznie wysłać maile.
+    """
+    group = Group(name="Mieszkanie")
+    group.members.extend([user_a, user_b])
+    db_session.add(group)
+    db_session.commit()
+    db_session.refresh(group)
+
+    expense = Expense(title="Internet", amount=10000, payer_id=user_a.id, group_id=group.id)
+    db_session.add(expense)
+    db_session.commit()
+
+    headers = {"X-Cron-Key": settings.CRON_SECRET}
+
+    with patch("app.api.balance.send_monthly_settlement_email", return_value=False), \
+         patch("app.api.balance.send_monthly_creditor_settlement_email", return_value=False):
+        failed_res = client.post("/api/settlements/monthly-trigger", headers=headers)
+        assert failed_res.status_code == 502
+
+    # W bazie nie powinno być żadnego znacznika wysłania
+    assert db_session.query(Notification).count() == 0
+
+    # Ponowienie po naprawie dostawcy maili powinno wysłać oba maile
+    with patch("app.api.balance.send_monthly_settlement_email", return_value=True) as mock_debtor_mail, \
+         patch("app.api.balance.send_monthly_creditor_settlement_email", return_value=True) as mock_creditor_mail:
+        retry_res = client.post("/api/settlements/monthly-trigger", headers=headers)
+        assert retry_res.status_code == 200
+        assert retry_res.json()["emails_sent"] == 2
+        assert mock_debtor_mail.call_count == 1
+        assert mock_creditor_mail.call_count == 1
+
 

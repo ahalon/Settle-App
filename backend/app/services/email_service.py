@@ -217,7 +217,7 @@ def send_monthly_settlement_email(
     recipient_name: str,
     group_name: str,
     settlements: list[dict],
-) -> None:
+) -> bool:
     rows_html = "".join(
         f"""
         <li style="margin-bottom: 8px;">
@@ -246,7 +246,7 @@ def send_monthly_settlement_email(
     </html>
     """
 
-    _send_email(recipient_email, f"SettleApp: Miesięczne rozliczenie grupy {group_name}", html_content)
+    return _send_email(recipient_email, f"SettleApp: Miesięczne rozliczenie grupy {group_name}", html_content)
 
 
 def send_monthly_creditor_settlement_email(
@@ -254,7 +254,7 @@ def send_monthly_creditor_settlement_email(
     recipient_name: str,
     group_name: str,
     credits: list[dict],
-) -> None:
+) -> bool:
     total_cents = sum(c.get("amount_cents", 0) for c in credits)
     total_pln = f"{total_cents / 100:.2f} PLN"
 
@@ -290,4 +290,4 @@ def send_monthly_creditor_settlement_email(
     </html>
     """
 
-    _send_email(recipient_email, f"SettleApp: Podsumowanie miesiąca grupy {group_name} - należności ({total_pln})", html_content)
+    return _send_email(recipient_email, f"SettleApp: Podsumowanie miesiąca grupy {group_name} - należności ({total_pln})", html_content)

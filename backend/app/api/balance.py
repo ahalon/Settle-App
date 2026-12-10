@@ -210,6 +210,9 @@ def dispatch_monthly_settlements(
 
     groups = db.query(Group).all()
     notified_users_count = 0
+    emails_sent = 0
+    emails_failed = 0
+    skipped_already_sent = 0
 
     for group in groups:
         if len(group.members) < 2:
@@ -250,11 +253,25 @@ def dispatch_monthly_settlements(
                     .first()
                 )
                 if already_sent:
+                    skipped_already_sent += 1
                     continue
 
+            # Wysyłamy e-mail synchronicznie, żeby mieć pewność doręczenia przed zapisaniem znacznika
+            email_ok = send_monthly_settlement_email(
+                recipient_email=user.email,
+                recipient_name=user.name,
+                group_name=group.name,
+                settlements=user_settlements,
+            )
+
+            if not email_ok:
+                emails_failed += 1
+                continue
+
+            emails_sent += 1
             notified_users_count += 1
 
-            # Push
+            # Push (opcjonalny, nie blokuje wysyłki maili)
             if user.expo_push_token:
                 if background_tasks:
                     background_tasks.add_task(
@@ -272,24 +289,7 @@ def dispatch_monthly_settlements(
                         data={"group_id": group.id, "type": "monthly_settlement"},
                     )
 
-            # Email
-            if background_tasks:
-                background_tasks.add_task(
-                    send_monthly_settlement_email,
-                    recipient_email=user.email,
-                    recipient_name=user.name,
-                    group_name=group.name,
-                    settlements=user_settlements,
-                )
-            else:
-                send_monthly_settlement_email(
-                    recipient_email=user.email,
-                    recipient_name=user.name,
-                    group_name=group.name,
-                    settlements=user_settlements,
-                )
-
-            # Zapisz znacznik wysłania maila rozliczeniowego
+            # Zapisz znacznik dopiero po udanej wysyłce maila
             db.add(
                 Notification(
                     user_id=user.id,
@@ -299,6 +299,7 @@ def dispatch_monthly_settlements(
                     message=f"Miesięczne rozliczenie email: wysłano {datetime.now(timezone.utc).isoformat()}",
                 )
             )
+            db.commit()
 
         # 2. Powiadomienia dla wierzycieli (ludzi na plusie)
         for user_id, user_credits in credits_by_user.items():
@@ -320,13 +321,28 @@ def dispatch_monthly_settlements(
                     .first()
                 )
                 if already_sent:
+                    skipped_already_sent += 1
                     continue
 
-            notified_users_count += 1
             total_cents = sum(c.get("amount_cents", 0) for c in user_credits)
             total_pln = f"{total_cents / 100:.2f} PLN"
 
-            # Push
+            # Wysyłamy e-mail synchronicznie, żeby mieć pewność doręczenia przed zapisaniem znacznika
+            email_ok = send_monthly_creditor_settlement_email(
+                recipient_email=user.email,
+                recipient_name=user.name,
+                group_name=group.name,
+                credits=user_credits,
+            )
+
+            if not email_ok:
+                emails_failed += 1
+                continue
+
+            emails_sent += 1
+            notified_users_count += 1
+
+            # Push (opcjonalny, nie blokuje wysyłki maili)
             if user.expo_push_token:
                 if background_tasks:
                     background_tasks.add_task(
@@ -344,24 +360,7 @@ def dispatch_monthly_settlements(
                         data={"group_id": group.id, "type": "monthly_settlement"},
                     )
 
-            # Email
-            if background_tasks:
-                background_tasks.add_task(
-                    send_monthly_creditor_settlement_email,
-                    recipient_email=user.email,
-                    recipient_name=user.name,
-                    group_name=group.name,
-                    credits=user_credits,
-                )
-            else:
-                send_monthly_creditor_settlement_email(
-                    recipient_email=user.email,
-                    recipient_name=user.name,
-                    group_name=group.name,
-                    credits=user_credits,
-                )
-
-            # Zapisz znacznik wysłania maila rozliczeniowego
+            # Zapisz znacznik dopiero po udanej wysyłce maila
             db.add(
                 Notification(
                     user_id=user.id,
@@ -371,13 +370,15 @@ def dispatch_monthly_settlements(
                     message=f"Miesięczne rozliczenie email: wysłano {datetime.now(timezone.utc).isoformat()}",
                 )
             )
-
-    db.commit()
+            db.commit()
 
     return {
-        "status": "success",
+        "status": "success" if emails_failed == 0 else "partial_failure",
         "processed_groups": len(groups),
         "notified_users": notified_users_count,
+        "emails_sent": emails_sent,
+        "emails_failed": emails_failed,
+        "skipped_already_sent": skipped_already_sent,
         "year": year,
         "month": month,
     }
@@ -391,18 +392,29 @@ def trigger_monthly_settlement(
     db: Session = Depends(get_db),
 ):
     """
-    Endpoint wywoływany 1. dnia miesiąca o 10:00 przez crona.
+    Endpoint wywoływany 1. dnia miesiąca przez crona.
     Wymaga nagłówka X-Cron-Key zgodnego z CRON_SECRET w ustawieniach.
     """
-    expected_secret = getattr(settings, "CRON_SECRET", "settleapp-secret-cron-key")
+    expected_secret = settings.CRON_SECRET
     if x_cron_key != expected_secret:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Nieautoryzowane wywołanie crona.",
         )
 
-    return dispatch_monthly_settlements(
+    result = dispatch_monthly_settlements(
         db=db,
         background_tasks=background_tasks,
         force=force,
     )
+
+    if result["emails_failed"] > 0:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=(
+                f"Nie udało się wysłać {result['emails_failed']} z "
+                f"{result['emails_sent'] + result['emails_failed']} maili rozliczeniowych."
+            ),
+        )
+
+    return result

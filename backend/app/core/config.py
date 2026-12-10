@@ -10,6 +10,7 @@ class Settings(BaseSettings):
     BACKEND_URL: str = "http://127.0.0.1:8000"
     DATABASE_URL: str = "sqlite:///./splitwise.db"
     EMAIL_FROM: str = ""
+    CRON_SECRET: str = "settleapp-secret-cron-key"
 
     # SMTP Configuration
     SMTP_HOST: str = "smtp.gmail.com"
